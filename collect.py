@@ -109,7 +109,7 @@ def okx_perp():
     oi = get("https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP")["data"][0]
     return {"funding_rate_8h_pct": round(f(fr["fundingRate"]) * 100, 6),
             "next_funding_time": iso_ms(int(fr["fundingTime"])),
-            "open_interest_btc": f(oi.get("oiCcy")), "open_interest_usd": f(oi.get("oiUsd"))}
+            "open_interest_btc": round(f(oi.get("oiCcy")), 2), "open_interest_usd": round(f(oi.get("oiUsd")))}
 
 
 def deribit_perp():
@@ -234,7 +234,9 @@ def deribit_options():
     out.sort(key=lambda x: x["days"])
 
     def near(target):
-        cands = [x for x in out if x["skew_put_minus_call"] is not None]
+        total = sum(x["notional_usd"] for x in out) or 1
+        # only liquid expiries (at least 3% of all options notional)
+        cands = [x for x in out if x["skew_put_minus_call"] is not None and x["notional_usd"] >= 0.03 * total]
         return min(cands, key=lambda x: abs(x["days"] - target))["expiry"] if cands else None
 
     dv = get("https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&resolution=3600"
