@@ -1,6 +1,6 @@
 # btc-feed
 
-Public BTC market data collected every 30 minutes by GitHub Actions, without API keys.
+Public BTC market data collected every 15 minutes by GitHub Actions, without API keys.
 The data lives on the `data` branch, which is rewritten as a single commit on every run, so it never grows.
 
 Files (branch `data`):
