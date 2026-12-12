@@ -382,6 +382,50 @@ def live_targets(h1_all, price, p, table):
     return out
 
 
+# "Orbit" rule (his model, tested 2019-2026): price is inside the live bands of some timeframes; the ruling TF is the
+# lowest of 1h/4h/12h/1d/1w whose band still holds the price, and the bet for the next 24 h is toward its middle.
+# Out of sample the direction was right 52-54% of the time over 24 h (by UTC hour of the call), nothing over 3-30 days.
+ORBIT_HIT_BY_UTC_HOUR = [(0, 9, 0.517), (9, 15, 0.521), (15, 24, 0.536)]
+
+def live_band(done, price):
+    w = done[-19:] + [price]
+    if len(w) < 20:
+        return None
+    m = sum(w) / 20
+    sd = (sum((x - m) ** 2 for x in w) / 20) ** 0.5
+    return m, m + 2 * sd, m - 2 * sd
+
+def orbit_call(h1_all, d1_done, w1_done, price):
+    now_s = int(NOW.timestamp())
+    done_h = [c for ts, c in h1_all if ts + 3600 <= now_s]
+    bands = {"1h": live_band(done_h, price)}
+    for p, name in ((4, "4h"), (12, "12h")):
+        blocks = {}
+        for ts, c in h1_all:
+            if ts + 3600 <= now_s:
+                blocks.setdefault(ts - ts % (p * 3600), []).append(c)
+        cur = now_s - now_s % (p * 3600)
+        done = [v[-1] for k, v in sorted(blocks.items()) if len(v) == p and k < cur]
+        bands[name] = live_band(done, price)
+    bands["1d"] = live_band([c for _, c in d1_done], price)
+    bands["1w"] = live_band([c for _, c in w1_done], price)
+    ruling = next((k for k in ("1h", "4h", "12h", "1d", "1w") if bands[k] and bands[k][2] <= price <= bands[k][1]), None)
+    out = {"price": price, "bands": {k: (None if v is None else {"middle": round(v[0], 2), "upper": round(v[1], 2),
+                                                              "lower": round(v[2], 2)}) for k, v in bands.items()}}
+    if ruling is None:
+        out.update({"ruling_tf": None, "note": "price is outside every band"})
+        return out
+    m, up, lo = bands[ruling]
+    hr = NOW.hour
+    hit = next(h for a, b, h in ORBIT_HIT_BY_UTC_HOUR if a <= hr < b)
+    out.update({"ruling_tf": ruling, "target_middle": round(m, 2),
+                "direction_24h": "up" if m > price else "down",
+                "position_in_ruling_band": round((price - lo) / (up - lo), 3) if up > lo else None,
+                "oos_hit_24h": hit,
+                "note": "direction toward the middle of the lowest band that holds the price; the price target for tomorrow stays near today's price"})
+    return out
+
+
 def bollinger():
     h1_all = candles(3600, pages=2)
     # completed bars only: drop the bar that is still open
@@ -421,6 +465,7 @@ def bollinger():
     res["last_4h_return_pct"] = round(r4 * 100, 3)
     res["last_hour_close_utc"] = iso_ms((h1[-1][0] + 3600) * 1000)
     price = h1_all[-1][1]
+    res["orbit"] = orbit_call(h1_all, d1, w1, price)
     res["targets"] = {"price": price, "price_time_utc": iso_ms(now_s * 1000),
                       "4h": live_targets(h1_all, price, 4, TOUCH_FIRST["4h"]),
                       "12h": live_targets(h1_all, price, 12, TOUCH_FIRST["12h"])}
