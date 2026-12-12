@@ -346,11 +346,47 @@ def bb_block(series):
             "position": pos, "events_last_bar": ev}
 
 
+# Which level of the higher-TF bands price touches first (Coinbase hourly highs/lows 2019-2026).
+# Rows: position in the live bands in 0.1 steps from the lower band (0) to the upper band (1);
+# values: share of cases where the level above was touched first, median hours to the first touch.
+# Below the middle the levels are the lower band and the middle, above it the middle and the upper band.
+TOUCH_FIRST = {"4h": [[0.065, 1], [0.228, 4], [0.502, 5], [0.733, 5], [0.91, 1], [0.084, 1], [0.27, 4], [0.514, 6], [0.747, 5], [0.938, 1]], "12h": [[0.075, 3], [0.246, 13], [0.517, 17], [0.698, 12], [0.902, 3], [0.084, 3], [0.278, 12], [0.52, 18], [0.741, 15], [0.941, 3]]}
+
+
+def live_targets(h1_all, price, p, table):
+    """h1_all: hourly (start_ts, close) incl. the open bar; bands = 19 completed p-hour closes + current price"""
+    blocks = {}
+    for ts, c in h1_all:
+        blocks.setdefault(ts - ts % (p * 3600), []).append((ts, c))
+    keys = sorted(blocks)
+    cur = keys[-1]
+    done = [blocks[k][-1][1] for k in keys[:-1] if len(blocks[k]) == p][-19:]
+    if len(done) < 19:
+        return None
+    w = done + [price]
+    m = sum(w) / 20
+    sd = (sum((x - m) ** 2 for x in w) / 20) ** 0.5
+    up, lo = m + 2 * sd, m - 2 * sd
+    pos = (price - lo) / (up - lo)
+    out = {"middle": round(m, 2), "upper": round(up, 2), "lower": round(lo, 2), "position_0_1": round(pos, 3)}
+    if 0 <= pos < 1:
+        hi_lvl, lo_lvl = (m, lo) if pos < 0.5 else (up, m)
+        names = ("middle", "lower") if pos < 0.5 else ("upper", "middle")
+        pu, hrs = table[min(9, int(pos * 10))]
+        out.update({"level_above": round(hi_lvl, 2), "level_above_name": names[0],
+                    "level_below": round(lo_lvl, 2), "level_below_name": names[1],
+                    "p_above_first": pu, "median_hours_to_touch": hrs,
+                    "p_by_distance_only": round((price - lo_lvl) / (hi_lvl - lo_lvl), 3)})
+    else:
+        out["note"] = "outside the bands: no tested first-touch rule"
+    return out
+
+
 def bollinger():
-    h1 = candles(3600, pages=2)
+    h1_all = candles(3600, pages=2)
     # completed bars only: drop the bar that is still open
     now_s = int(NOW.timestamp())
-    h1 = [x for x in h1 if x[0] + 3600 <= now_s]
+    h1 = [x for x in h1_all if x[0] + 3600 <= now_s]
     # 4h bars aligned to 00/04/08/... UTC, close = last hourly close of the block
     blocks = {}
     for ts, c in h1:
@@ -384,6 +420,10 @@ def bollinger():
     r4 = math.log(h1[-1][1] / h1[-5][1])
     res["last_4h_return_pct"] = round(r4 * 100, 3)
     res["last_hour_close_utc"] = iso_ms((h1[-1][0] + 3600) * 1000)
+    price = h1_all[-1][1]
+    res["targets"] = {"price": price, "price_time_utc": iso_ms(now_s * 1000),
+                      "4h": live_targets(h1_all, price, 4, TOUCH_FIRST["4h"]),
+                      "12h": live_targets(h1_all, price, 12, TOUCH_FIRST["12h"])}
     return res
 
 
