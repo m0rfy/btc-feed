@@ -428,6 +428,35 @@ def bollinger():
 
 
 # ---------- main ----------
+# Halving-cycle phase call (tested 2017-2026 walk-forward by year, see README).
+# Mean log return over the next h days, by 60-day bin of days since the last halving, learned from 2011-2026.
+HALVINGS = ["2012-11-28", "2016-07-09", "2020-05-11", "2024-04-20"]
+HALVING_TABLE = {"1": {"0": 0.00164, "1": 0.00718, "2": 0.00513, "3": 0.00528, "4": 0.00311, "5": 0.00989, "6": 0.00116, "7": 0.00228, "8": 0.00342, "9": -0.0024, "10": -0.00409, "11": -0.00226, "12": -0.00549, "13": 0.00092, "14": -0.00141, "15": -0.00272, "16": 0.00261, "17": 0.00749, "18": 0.00156, "19": -0.00271, "20": 0.00122, "21": 0.00527, "22": -0.00104, "23": 0.0049}, "3": {"0": 0.00486, "1": 0.02137, "2": 0.01451, "3": 0.01612, "4": 0.0101, "5": 0.02917, "6": 0.00309, "7": 0.00761, "8": 0.00967, "9": -0.00726, "10": -0.01287, "11": -0.0062, "12": -0.01605, "13": 0.00232, "14": -0.00447, "15": -0.0075, "16": 0.00754, "17": 0.02354, "18": 0.00289, "19": -0.00835, "20": 0.00529, "21": 0.01482, "22": -0.00389, "23": 0.01774}, "7": {"0": 0.00983, "1": 0.05451, "2": 0.02857, "3": 0.03647, "4": 0.02888, "5": 0.06633, "6": 0.00419, "7": 0.01596, "8": 0.02847, "9": -0.02308, "10": -0.02669, "11": -0.01444, "12": -0.03481, "13": 0.00204, "14": -0.00989, "15": -0.01725, "16": 0.0182, "17": 0.05392, "18": 0.0038, "19": -0.01101, "20": 0.00753, "21": 0.0348, "22": -0.00625, "23": 0.04055}, "30": {"0": 0.07276, "1": 0.22337, "2": 0.10733, "3": 0.13235, "4": 0.16305, "5": 0.23015, "6": 0.03203, "7": 0.06807, "8": 0.12499, "9": -0.12786, "10": -0.08951, "11": -0.04997, "12": -0.13765, "13": -0.00113, "14": -0.0591, "15": -0.01158, "16": 0.10015, "17": 0.18174, "18": 0.01249, "19": -0.03672, "20": 0.05824, "21": 0.07727, "22": 0.11488, "23": 0.04069}, "90": {"0": 0.47566, "1": 0.48871, "2": 0.3626, "3": 0.45146, "4": 0.59674, "5": 0.40174, "6": 0.15182, "7": 0.31376, "8": -0.0765, "9": -0.30133, "10": -0.21758, "11": -0.27635, "12": -0.18124, "13": -0.13458, "14": -0.08567, "15": 0.23183, "16": 0.45909, "17": 0.27702, "18": -0.06533, "19": 0.00515, "20": 0.31123, "21": 0.0824, "22": 0.32425, "23": 0.0608}}
+HALVING_BETA = {"1": 0.193, "3": 0.195, "7": 0.17, "30": 0.149, "90": 0.301}
+HALVING_STATS = {  # out-of-sample direction hit rate 2017-2026, share of up moves, independent cases, hit 2022-2026
+    "1": [0.510, 0.517, 3550, 0.511], "3": [0.534, 0.536, 1182, 0.550], "7": [0.525, 0.527, 506, 0.544],
+    "30": [0.584, 0.546, 117, 0.603], "90": [0.689, 0.564, 38, 0.724]}
+HORIZON_NAMES = {"1": "1d", "3": "3d", "7": "7d", "30": "1m", "90": "3m"}
+
+def cycle_call(price):
+    now = datetime.now(timezone.utc)
+    last = max(h for h in HALVINGS if h <= now.strftime("%Y-%m-%d"))
+    days = (now - datetime.strptime(last, "%Y-%m-%d").replace(tzinfo=timezone.utc)).days
+    b = str(min(days // 60, 26))
+    out = {"model": "halving_phase", "days_since_halving": days, "bin": int(b), "price": price, "horizons": {}}
+    for h, tab in HALVING_TABLE.items():
+        mu = tab.get(b)
+        if mu is None:
+            continue
+        hit, up, n, hit_recent = HALVING_STATS[h]
+        out["horizons"][HORIZON_NAMES[h]] = {
+            "direction": "up" if mu > 0 else "down",
+            "target": round(price * math.exp(mu * HALVING_BETA[h])),
+            "past_cycles_mean_pct": round((math.exp(mu) - 1) * 100, 1),
+            "oos_hit": hit, "base_up_rate": up, "independent_cases": n, "oos_hit_2022_2026": hit_recent}
+    return out
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     state = load(os.path.join(OUT, "state.json"), {})
@@ -455,6 +484,8 @@ def main():
                                "note": "next 4h more often moves back after a move under 2 sigma; size is small (0.01-0.04%)"}
 
     cb, kr, us = snap["coinbase"], snap["kraken"], snap["usdt_spot"]
+    if cb or kr:
+        snap["cycle_call"] = run("cycle_call", lambda: cycle_call((cb or kr)["price"]))
     prem = None
     if cb and kr and us and kr.get("usdt_usd"):
         prem = round((cb["price"] / (us["price"] * kr["usdt_usd"]) - 1) * 100, 4)
@@ -491,6 +522,8 @@ def main():
         row["liq_okx_short_usd"] = row.get("liq_okx_short_usd", 0) + lq["since_last_run_short_usd"]
     st = snap["stablecoins"]; put("stablecoins_total_usd", st and st["total_usd"])
     fg = snap["fear_greed"]; put("fear_greed", fg and fg["value"])
+    if snap.get("cycle_call") and "cycle_call" not in row:
+        row["cycle_call"] = {"at": snap["generated_at"], **snap["cycle_call"]}
     row["updated_at"] = snap["generated_at"]
     for k in sorted(rows)[:-KEEP_DAYS]:
         del rows[k]
