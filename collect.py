@@ -12,7 +12,7 @@ import os
 import sys
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 UA = {"User-Agent": "btc-feed/1.0 (+github actions)", "Accept": "application/json"}
 OUT = sys.argv[1] if len(sys.argv) > 1 else "out"
@@ -279,6 +279,114 @@ def fear_greed():
             "time": iso_ms(int(d["timestamp"]) * 1000)}
 
 
+# ---------- Bollinger bands (20, 2) on Coinbase candles + setups checked out of sample ----------
+# Out-of-sample hit rates (walk-forward 2019-2026, Benjamini-Hochberg q < 0.05), see research notes.
+BB_SETUPS = {
+    "1h_mid_down": ("1h close crossed below the middle band", "up", 4, 0.546, 3707),
+    "1h_lower_break": ("1h close broke below the lower band", "up", 4, 0.557, 1876),
+    "1h_lower_reentry": ("1h close came back inside from below", "up", 4, 0.548, 1895),
+    "1h_squeeze_break_down": ("1h squeeze, then break below the lower band", "up", 4, 0.566, 641),
+    "4h_mid_down": ("4h close crossed below the middle band", "up", 4, 0.560, 985),
+    "all_tf_above_1h_mid_up": ("1h crossed above the middle, 4h, 1d and 1w above the middle", "down", 4, 0.552, 829),
+    "all_tf_below_1h_mid_down": ("1h crossed below the middle, 4h, 1d and 1w below the middle", "up", 4, 0.565, 545),
+    "4h_mid_up_1d_above": ("4h crossed above the middle while 1d is above the middle", "down", 4, 0.555, 438),
+    "1d_mid_up": ("daily close (00:00 UTC) crossed above the middle band", "down", 24, 0.618, 165),
+}
+
+
+def candles(gran, pages=1):
+    rows = {}
+    end = NOW
+    for _ in range(pages):
+        start = end - timedelta(seconds=gran * 299)
+        url = ("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=%d&start=%s&end=%s"
+               % (gran, start.strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        for c in get(url):
+            rows[int(c[0])] = float(c[4])
+        end = start
+    return sorted(rows.items())  # (start_ts, close)
+
+
+def bb_series(closes):
+    out = []
+    for i in range(len(closes)):
+        if i < 19:
+            out.append(None); continue
+        w = closes[i - 19:i + 1]
+        m = sum(w) / 20
+        sd = (sum((x - m) ** 2 for x in w) / 20) ** 0.5
+        out.append((m, m + 2 * sd, m - 2 * sd, 4 * sd / m))
+    return out
+
+
+def bb_block(series):
+    closes = [c for _, c in series]
+    b = bb_series(closes)
+    c, (m, up, lo, bw) = closes[-1], b[-1]
+    pc, (pm, pup, plo, _) = closes[-2], b[-2]
+    bws = [x[3] for x in b[-120:] if x]
+    pos = ("above upper" if c > up else "below lower" if c < lo else
+           "upper half" if c >= m else "lower half")
+    ev = []
+    if c > up and pc <= pup: ev.append("upper_break")
+    if c < lo and pc >= plo: ev.append("lower_break")
+    if c > m and pc <= pm: ev.append("mid_up")
+    if c < m and pc >= pm: ev.append("mid_down")
+    if c < up and pc >= pup: ev.append("upper_reentry")
+    if c > lo and pc <= plo: ev.append("lower_reentry")
+    pct = sum(1 for x in bws if x < bw) / len(bws) if bws else None
+    recent_bw = [x[3] for x in b[-6:-1] if x]
+    squeeze = False
+    if len(bws) >= 60:
+        q10 = sorted(bws)[int(0.1 * (len(bws) - 1))]
+        squeeze = any(x <= q10 for x in recent_bw)
+    return {"bar_start_utc": iso_ms(series[-1][0] * 1000), "close": c, "middle": round(m, 2),
+            "upper": round(up, 2), "lower": round(lo, 2), "bandwidth_pct": round(bw * 100, 2),
+            "bandwidth_rank_120": round(pct, 2) if pct is not None else None, "squeeze_recent": squeeze,
+            "position": pos, "events_last_bar": ev}
+
+
+def bollinger():
+    h1 = candles(3600, pages=2)
+    # completed bars only: drop the bar that is still open
+    now_s = int(NOW.timestamp())
+    h1 = [x for x in h1 if x[0] + 3600 <= now_s]
+    # 4h bars aligned to 00/04/08/... UTC, close = last hourly close of the block
+    blocks = {}
+    for ts, c in h1:
+        blocks.setdefault(ts - ts % 14400, []).append((ts, c))
+    h4 = [(k, v[-1][1]) for k, v in sorted(blocks.items()) if len(v) == 4]
+    d1 = [x for x in candles(86400) if x[0] + 86400 <= now_s]
+    weeks = {}
+    for ts, c in d1:
+        dt = datetime.fromtimestamp(ts, timezone.utc)
+        wk = ts - dt.weekday() * 86400
+        weeks.setdefault(wk, []).append((ts, c))
+    w1 = [(k, v[-1][1]) for k, v in sorted(weeks.items()) if len(v) == 7]
+    res = {"1h": bb_block(h1), "4h": bb_block(h4), "1d": bb_block(d1), "1w": bb_block(w1)}
+    above = {k: res[k]["close"] > res[k]["middle"] for k in res}
+    ev1, ev4, evd = res["1h"]["events_last_bar"], res["4h"]["events_last_bar"], res["1d"]["events_last_bar"]
+    fired = []
+    if "mid_down" in ev1: fired.append("1h_mid_down")
+    if "lower_break" in ev1: fired.append("1h_lower_break")
+    if "lower_reentry" in ev1: fired.append("1h_lower_reentry")
+    if "lower_break" in ev1 and res["1h"]["squeeze_recent"]: fired.append("1h_squeeze_break_down")
+    if "mid_down" in ev4: fired.append("4h_mid_down")
+    if "mid_up" in ev1 and above["4h"] and above["1d"] and above["1w"]: fired.append("all_tf_above_1h_mid_up")
+    if "mid_down" in ev1 and not above["4h"] and not above["1d"] and not above["1w"]: fired.append("all_tf_below_1h_mid_down")
+    if "mid_up" in ev4 and above["1d"]: fired.append("4h_mid_up_1d_above")
+    if "mid_up" in evd: fired.append("1d_mid_up")
+    res["setups_fired"] = [{"id": k, "what": BB_SETUPS[k][0], "direction": BB_SETUPS[k][1],
+                            "horizon_h": BB_SETUPS[k][2], "oos_hit": BB_SETUPS[k][3], "oos_cases": BB_SETUPS[k][4],
+                            "valid_until_utc": iso_ms((h1[-1][0] + 3600 + BB_SETUPS[k][2] * 3600) * 1000)}
+                           for k in fired]
+    # 4h reversal rule: after a 4h move smaller than 2 sigma, the next 4h more often goes back (54% out of sample)
+    r4 = math.log(h1[-1][1] / h1[-5][1])
+    res["last_4h_return_pct"] = round(r4 * 100, 3)
+    res["last_hour_close_utc"] = iso_ms((h1[-1][0] + 3600) * 1000)
+    return res
+
+
 # ---------- main ----------
 def main():
     os.makedirs(OUT, exist_ok=True)
@@ -294,6 +402,17 @@ def main():
     snap["options"] = run("deribit_options", deribit_options)
     snap["stablecoins"] = run("stablecoins", stablecoins)
     snap["fear_greed"] = run("fear_greed", fear_greed)
+    snap["bollinger"] = run("bollinger", bollinger)
+    bb, op = snap["bollinger"], snap["options"]
+    if bb and op and op.get("dvol"):
+        sig4 = op["dvol"] / 100 * math.sqrt(4 / 8760) * 100
+        z = bb["last_4h_return_pct"] / sig4
+        snap["reversal_4h"] = {"last_4h_return_pct": bb["last_4h_return_pct"], "sigma_4h_pct": round(sig4, 3),
+                               "z": round(z, 2),
+                               "direction": (None if abs(z) >= 2 or bb["last_4h_return_pct"] == 0 else
+                                             ("down" if bb["last_4h_return_pct"] > 0 else "up")),
+                               "oos_hit": 0.54 if abs(z) < 2 else None,
+                               "note": "next 4h more often moves back after a move under 2 sigma; size is small (0.01-0.04%)"}
 
     cb, kr, us = snap["coinbase"], snap["kraken"], snap["usdt_spot"]
     prem = None
