@@ -1,33 +1,66 @@
 name: collect
+# GitHub's own schedule is best effort: for this new repository it fired
+# about twice a day instead of every 30 minutes. So the workflow keeps
+# itself alive: one run collects at :07 and :37 for about 5.5 hours, then
+# starts the next run with workflow_dispatch (the one event GITHUB_TOKEN
+# may trigger). The cron below only restarts the chain if it ever breaks.
 on:
   schedule:
-   - cron: "7,37 * * * *"
+    - cron: "7 */3 * * *"
   workflow_dispatch:
+    inputs:
+      parent:
+        description: "Run that started this one (set by the chain)"
+        required: false
+        default: "0"
 permissions:
   contents: write
-concurrency:
-  group: collect
-  cancel-in-progress: false
+  actions: write
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LOOP_SECONDS: 19800 # stop collecting after 5.5 h, then hand over
     steps:
       - uses: actions/checkout@v4
-      - name: Load previous data
+      - name: Skip if another run is already collecting
+        id: guard
+        env:
+          PARENT: ${{ inputs.parent || '0' }}
         run: |
+          others=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/collect.yml/runs?status=in_progress&per_page=20" \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and .id != ${PARENT})] | length")
+          echo "others=$others" >> "$GITHUB_OUTPUT"
+          [ "$others" = "0" ] || echo "Another run is collecting, exiting."
+      - name: Collect every 30 minutes
+        if: steps.guard.outputs.others == '0'
+        run: |
+          publish() {
+            rm -rf out/.git
+            ( cd out
+              git init -q -b data
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add -A
+              git commit -qm "snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data )
+          }
           mkdir -p out
           if git fetch --depth=1 origin data; then git archive origin/data | tar -x -C out; fi
-      - name: Collect
-        run: python3 -I collect.py out
-      - name: Publish to data branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd out
-          git init -q -b data
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -qm "snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+          start=$(date +%s)
+          while :; do
+            python3 -I collect.py out && publish || echo "collect or publish failed, will retry next slot"
+            now=$(date +%s)
+            # next :07 or :37 minute mark
+            m=$(( (now / 60) % 60 )); s=$(( now % 60 ))
+            if [ $m -lt 7 ]; then wait=$(( (7 - m) * 60 - s ))
+            elif [ $m -lt 37 ]; then wait=$(( (37 - m) * 60 - s ))
+            else wait=$(( (67 - m) * 60 - s )); fi
+            [ $(( now + wait - start )) -lt "$LOOP_SECONDS" ] || break
+            sleep "$wait"
+          done
+      - name: Start the next run
+        if: ${{ !cancelled() && steps.guard.outputs.others == '0' }}
+        run: gh workflow run collect.yml --ref "${GITHUB_REF_NAME}" -f parent="${GITHUB_RUN_ID}"
