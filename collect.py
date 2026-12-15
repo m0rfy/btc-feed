@@ -476,7 +476,7 @@ def bollinger():
 # Bars: 1h, 4h (00/04/08... UTC), 12h (00/12 UTC), 1d (00:00 UTC), 1w (Monday 00:00 UTC), built from Coinbase
 # BTC-USD candles. Heikin-Ashi: close = (O+H+L+C)/4, open = (previous HA open + previous HA close)/2, seeded with
 # (O+C)/2. EMAs start from the first value (as TradingView's ta.ema); 120-900 bars of history make the seed irrelevant.
-MACD_FAST, MACD_SLOW, MACD_SIG = 12, 26, 9
+MACD_SETS = {"standard": (12, 26, 9), "fib": (21, 55, 34)}  # fib: his 21/55/34 set
 
 
 def candles_ohlc(gran, pages):
@@ -522,9 +522,10 @@ def ema(xs, n):
     return out
 
 
-def macd_series(closes):
-    line = [f_ - s_ for f_, s_ in zip(ema(closes, MACD_FAST), ema(closes, MACD_SLOW))]
-    sig = ema(line, MACD_SIG)
+def macd_series(closes, params):
+    fast, slow, sg = params
+    line = [f_ - s_ for f_, s_ in zip(ema(closes, fast), ema(closes, slow))]
+    sig = ema(line, sg)
     return line, sig, [l_ - s_ for l_, s_ in zip(line, sig)]
 
 
@@ -543,11 +544,11 @@ def macd_point(line, sig, hist, i):
             "cross_last_bar": cross, "zero_cross_last_bar": zero, "bars_since_signal_cross": i - j}
 
 
-def macd_tf(bars, sec, ha):
+def macd_tf(bars, sec, ha, params):
     """bars incl. the open one; 'bar' = last completed bar, 'live' = the open bar as a chart shows it now"""
     now_s = int(NOW.timestamp())
     src = heikin_ashi(bars) if ha else bars
-    line, sig, hist = macd_series([b[1][3] for b in src])
+    line, sig, hist = macd_series([b[1][3] for b in src], params)
     done = [i for i, (ts, _) in enumerate(src) if ts + sec <= now_s]
     i = done[-1]
     o, h, l, c = src[i][1]
@@ -567,15 +568,17 @@ def macd_tf(bars, sec, ha):
 def macd_all():
     h1 = candles_ohlc(3600, 3)
     h6 = candles_ohlc(21600, 2)
-    d1 = candles_ohlc(86400, 3)
+    d1 = candles_ohlc(86400, 6)  # ~1800 days: enough weeks for the 55-period EMA
     week = lambda ts: ts - datetime.fromtimestamp(ts, timezone.utc).weekday() * 86400
     tfs = {"1h": (h1, 3600), "4h": (resample(h1, lambda t: t - t % 14400), 14400),
            "12h": (resample(h6, lambda t: t - t % 43200), 43200), "1d": (d1, 86400),
            "1w": (resample(d1, week), 604800)}
     res = {}
-    for ha, name in ((True, "heikin_ashi"), (False, "regular")):
-        res[name] = {"params": [MACD_FAST, MACD_SLOW, MACD_SIG], "source": "Coinbase BTC-USD",
-                     **{tf: macd_tf(b, sec, ha) for tf, (b, sec) in tfs.items()}}
+    for ha, name, pset in ((True, "heikin_ashi", "standard"), (False, "regular", "standard"),
+                           (True, "heikin_ashi_fib", "fib")):
+        params = MACD_SETS[pset]
+        res[name] = {"params": list(params), "source": "Coinbase BTC-USD",
+                     **{tf: macd_tf(b, sec, ha, params) for tf, (b, sec) in tfs.items()}}
     return res
 
 
@@ -627,6 +630,7 @@ def main():
     mc = run("macd", macd_all)
     snap["macd_ha"] = mc and mc["heikin_ashi"]
     snap["macd_regular"] = mc and mc["regular"]
+    snap["macd_ha_fib"] = mc and mc["heikin_ashi_fib"]
     bb, op = snap["bollinger"], snap["options"]
     if bb and op and op.get("dvol"):
         sig4 = op["dvol"] / 100 * math.sqrt(4 / 8760) * 100
