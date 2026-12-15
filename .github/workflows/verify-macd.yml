@@ -1,0 +1,13 @@
+name: verify-macd
+on:
+  push:
+    branches: [claude/project-thread-il80id]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q pandas
+      - run: python3 -I collect.py tmp_out > /dev/null && python3 -c "import json;d=json.load(open('tmp_out/latest.json'));print(json.dumps({'status':d['status'].get('macd'),'macd_ha':d['macd_ha'],'macd_regular':{k:{x:v[x] for x in ('macd','signal','hist')} for k,v in d['macd_regular'].items() if isinstance(v,dict) and 'macd' in v}},indent=1))"
+      - run: python3 verify/check_macd.py tmp_out/latest.json
