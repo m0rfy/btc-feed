@@ -51,6 +51,8 @@ jobs:
           if git fetch --depth=1 origin data; then git archive origin/data | tar -x -C out; fi
           start=$(date +%s)
           while :; do
+            # pick up the newest collect.py from the branch, so code changes apply at the next slot
+            git fetch -q --depth=1 origin "${GITHUB_REF_NAME}" && git checkout -q FETCH_HEAD -- collect.py || true
             python3 -I collect.py out && publish || echo "collect or publish failed, will retry next slot"
             now=$(date +%s)
             # next :07 or :37 minute mark

@@ -472,6 +472,113 @@ def bollinger():
     return res
 
 
+# ---------- MACD (12, 26, 9) on Heikin-Ashi and on regular candles ----------
+# Bars: 1h, 4h (00/04/08... UTC), 12h (00/12 UTC), 1d (00:00 UTC), 1w (Monday 00:00 UTC), built from Coinbase
+# BTC-USD candles. Heikin-Ashi: close = (O+H+L+C)/4, open = (previous HA open + previous HA close)/2, seeded with
+# (O+C)/2. EMAs start from the first value (as TradingView's ta.ema); 120-900 bars of history make the seed irrelevant.
+MACD_FAST, MACD_SLOW, MACD_SIG = 12, 26, 9
+
+
+def candles_ohlc(gran, pages):
+    rows = {}
+    end = NOW
+    for _ in range(pages):
+        start = end - timedelta(seconds=gran * 299)
+        url = ("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=%d&start=%s&end=%s"
+               % (gran, start.strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        for c in get(url):  # [time, low, high, open, close, volume]
+            rows[int(c[0])] = (float(c[3]), float(c[2]), float(c[1]), float(c[4]))
+        end = start
+    return sorted(rows.items())  # (start_ts, (o, h, l, c)), the last bar may still be open
+
+
+def resample(bars, key):
+    """bars: (start_ts, (o, h, l, c)); key(ts) -> start of the bigger bar"""
+    out = {}
+    for ts, (o, h, l, c) in bars:
+        k = key(ts)
+        if k not in out:
+            out[k] = [o, h, l, c]
+        else:
+            b = out[k]; b[1] = max(b[1], h); b[2] = min(b[2], l); b[3] = c
+    res = [(k, tuple(v)) for k, v in sorted(out.items())]
+    # the oldest bigger bar is partial when the history starts inside it
+    return res[1:] if bars and key(bars[0][0]) != bars[0][0] else res
+
+
+def heikin_ashi(bars):
+    out = []
+    for i, (ts, (o, h, l, c)) in enumerate(bars):
+        hc = (o + h + l + c) / 4
+        ho = (o + c) / 2 if i == 0 else (out[-1][1][0] + out[-1][1][3]) / 2
+        out.append((ts, (ho, max(h, ho, hc), min(l, ho, hc), hc)))
+    return out
+
+
+def ema(xs, n):
+    a, out = 2 / (n + 1), []
+    for x in xs:
+        out.append(x if not out else a * x + (1 - a) * out[-1])
+    return out
+
+
+def macd_series(closes):
+    line = [f_ - s_ for f_, s_ in zip(ema(closes, MACD_FAST), ema(closes, MACD_SLOW))]
+    sig = ema(line, MACD_SIG)
+    return line, sig, [l_ - s_ for l_, s_ in zip(line, sig)]
+
+
+def macd_point(line, sig, hist, i):
+    m, s, h, pm, ps, ph = line[i], sig[i], hist[i], line[i - 1], sig[i - 1], hist[i - 1]
+    cross = "bullish" if pm <= ps and m > s else "bearish" if pm >= ps and m < s else None
+    zero = "up" if pm <= 0 < m else "down" if pm >= 0 > m else None
+    j = i
+    while j > 0 and (hist[j] > 0) == (hist[j - 1] > 0):
+        j -= 1
+    return {"macd": round(m, 2), "signal": round(s, 2), "hist": round(h, 2), "hist_prev": round(ph, 2),
+            "line_vs_zero": "above" if m > 0 else "below",
+            "hist_side": "positive" if h > 0 else "negative",
+            "hist_change": "rising" if h > ph else "falling",
+            "hist_size": "expanding" if abs(h) > abs(ph) else "shrinking",
+            "cross_last_bar": cross, "zero_cross_last_bar": zero, "bars_since_signal_cross": i - j}
+
+
+def macd_tf(bars, sec, ha):
+    """bars incl. the open one; 'bar' = last completed bar, 'live' = the open bar as a chart shows it now"""
+    now_s = int(NOW.timestamp())
+    src = heikin_ashi(bars) if ha else bars
+    line, sig, hist = macd_series([b[1][3] for b in src])
+    done = [i for i, (ts, _) in enumerate(src) if ts + sec <= now_s]
+    i = done[-1]
+    o, h, l, c = src[i][1]
+    out = {"bars_used": i + 1, "bar_start_utc": iso_ms(src[i][0] * 1000),
+           "bar_open": round(o, 2), "bar_close": round(c, 2),
+           "bar_color": "green" if c >= o else "red", **macd_point(line, sig, hist, i)}
+    if i + 1 < len(src):
+        lo_, lc_ = src[-1][1][0], src[-1][1][3]
+        lv = macd_point(line, sig, hist, len(src) - 1)
+        out["live"] = {"bar_start_utc": iso_ms(src[-1][0] * 1000), "bar_open": round(lo_, 2),
+                       "bar_close": round(lc_, 2), "bar_color": "green" if lc_ >= lo_ else "red",
+                       **{k: lv[k] for k in ("macd", "signal", "hist", "line_vs_zero", "hist_side",
+                                              "hist_change", "hist_size", "cross_last_bar")}}
+    return out
+
+
+def macd_all():
+    h1 = candles_ohlc(3600, 3)
+    h6 = candles_ohlc(21600, 2)
+    d1 = candles_ohlc(86400, 3)
+    week = lambda ts: ts - datetime.fromtimestamp(ts, timezone.utc).weekday() * 86400
+    tfs = {"1h": (h1, 3600), "4h": (resample(h1, lambda t: t - t % 14400), 14400),
+           "12h": (resample(h6, lambda t: t - t % 43200), 43200), "1d": (d1, 86400),
+           "1w": (resample(d1, week), 604800)}
+    res = {}
+    for ha, name in ((True, "heikin_ashi"), (False, "regular")):
+        res[name] = {"params": [MACD_FAST, MACD_SLOW, MACD_SIG], "source": "Coinbase BTC-USD",
+                     **{tf: macd_tf(b, sec, ha) for tf, (b, sec) in tfs.items()}}
+    return res
+
+
 # ---------- main ----------
 # Halving-cycle phase call (tested 2017-2026 walk-forward by year, see README).
 # Mean log return over the next h days, by 60-day bin of days since the last halving, learned from 2011-2026.
@@ -517,6 +624,9 @@ def main():
     snap["stablecoins"] = run("stablecoins", stablecoins)
     snap["fear_greed"] = run("fear_greed", fear_greed)
     snap["bollinger"] = run("bollinger", bollinger)
+    mc = run("macd", macd_all)
+    snap["macd_ha"] = mc and mc["heikin_ashi"]
+    snap["macd_regular"] = mc and mc["regular"]
     bb, op = snap["bollinger"], snap["options"]
     if bb and op and op.get("dvol"):
         sig4 = op["dvol"] / 100 * math.sqrt(4 / 8760) * 100
