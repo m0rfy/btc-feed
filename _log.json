@@ -1,0 +1,44 @@
+{
+ "generated_at": "2026-12-16T19:12:09Z",
+ "steps": {
+  "coinbase_hourly": {
+   "ok": true,
+   "rows": 87284,
+   "sec": 84.6
+  },
+  "deribit_funding": {
+   "ok": true,
+   "rows": 66881,
+   "sec": 82.7
+  },
+  "deribit_dvol": {
+   "ok": true,
+   "rows": 50251,
+   "sec": 21.7
+  },
+  "hyperliquid_funding": {
+   "ok": true,
+   "rows": 30986,
+   "sec": 38.5
+  },
+  "bitmex_funding": {
+   "ok": false,
+   "error": "HTTPError: HTTP Error 403: Forbidden"
+  },
+  "fear_greed": {
+   "ok": true,
+   "rows": 3237,
+   "sec": 0.6
+  },
+  "okx_rubik": {
+   "ok": true,
+   "rows": 432,
+   "sec": 0.5
+  },
+  "fomc_pages": {
+   "ok": true,
+   "rows": 1,
+   "sec": 65.2
+  }
+ }
+}
